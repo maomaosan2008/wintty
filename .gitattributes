@@ -13,6 +13,9 @@
 *.glsl text eol=lf
 *.blp text eol=lf
 
+# Shell integration scripts are also sourced by Unix shells on Windows (WSL).
+src/shell-integration/** text=auto eol=lf
+
 # Config/build files - always LF
 *.zon text eol=lf
 *.nix text eol=lf
