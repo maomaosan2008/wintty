@@ -1,0 +1,140 @@
+name: Sync upstream Wintty
+
+on:
+  schedule:
+    # Sunday, ahead of the community build at 09:17 UTC.
+    - cron: '37 5 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream-windows
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'maomaosan2008/wintty' && github.ref == 'refs/heads/windows'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+      bundle: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: windows
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge upstream windows locally
+        id: merge
+        shell: bash
+        run: |
+          base=$(git rev-parse HEAD)
+          git fetch --no-tags https://github.com/deblasis/wintty.git refs/heads/windows
+          if git merge-base --is-ancestor FETCH_HEAD "$base"; then
+            echo 'The fork already includes the current upstream commit.'
+            exit 0
+          fi
+
+          if ! git -c user.name='github-actions[bot]' \
+                   -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                   merge --no-edit FETCH_HEAD; then
+            echo '::error::Upstream merge failed. Resolve it in the fork before retrying.'
+            exit 1
+          fi
+
+          # The fork's original right-click fix must remain in the merge history.
+          git merge-base --is-ancestor 1ed544e05aaaa96dda1cf9fa7350a44d7fe90cd6 HEAD
+          candidate=$(git rev-parse HEAD)
+          printf 'base=%s\ncandidate=%s\n' "$base" "$candidate" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Zig
+        if: steps.merge.outputs.candidate != ''
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+
+      - name: Set up .NET
+        if: steps.merge.outputs.candidate != ''
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+
+      - name: Build libghostty
+        if: steps.merge.outputs.candidate != ''
+        run: zig build -Dapp-runtime=none -Doptimize=ReleaseFast
+
+      - name: Build Windows solution
+        if: steps.merge.outputs.candidate != ''
+        run: dotnet build windows/Ghostty.sln -c Release /p:Platform=x64 /p:RestoreLockedMode=true
+
+      - name: Check right-click regression
+        if: steps.merge.outputs.candidate != ''
+        shell: pwsh
+        run: |
+          dotnet test windows/Ghostty.Tests/Ghostty.Tests.csproj -c Release --no-build --no-restore /p:Platform=x64 `
+            --filter 'FullyQualifiedName=Ghostty.Tests.Wiring.TestSeamWiringTests.RightClickMenu_ArmsOnlyForTheConfiguredMenuAction' `
+            --logger 'trx;LogFileName=right-click.trx' --results-directory $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = [xml](Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'right-click.trx'))
+          if ([int]$result.TestRun.ResultSummary.Counters.passed -lt 1) {
+            throw 'The right-click regression test did not run successfully.'
+          }
+
+      - name: Bundle validated commit
+        if: steps.merge.outputs.candidate != ''
+        shell: bash
+        env:
+          BASE: ${{ steps.merge.outputs.base }}
+          CANDIDATE: ${{ steps.merge.outputs.candidate }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git bundle create "$RUNNER_TEMP/wintty-sync.bundle" HEAD "^$BASE"
+
+      - name: Save validated commit bundle
+        id: upload
+        if: steps.merge.outputs.candidate != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wintty-sync-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wintty-sync.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: windows
+          fetch-depth: 0
+          # GitHub may require Workflows: write when upstream edits workflow files.
+          token: ${{ secrets.WINTTY_SYNC_TOKEN || github.token }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.validate.outputs.bundle }}
+          path: ${{ runner.temp }}/wintty-sync
+
+      - name: Push the validated merge
+        shell: bash
+        env:
+          BASE: ${{ needs.validate.outputs.base }}
+          CANDIDATE: ${{ needs.validate.outputs.candidate }}
+        run: |
+          if [[ $(git rev-parse HEAD) != "$BASE" ]]; then
+            echo '::error::The fork changed during validation. Re-run to test the new branch tip.'
+            exit 1
+          fi
+
+          git fetch "$RUNNER_TEMP/wintty-sync/wintty-sync.bundle" HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          git push origin "$CANDIDATE:refs/heads/windows"
