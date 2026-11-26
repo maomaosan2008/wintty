@@ -313,6 +313,8 @@ internal sealed partial class ConfigService : IConfigService, Ghostty.Core.Profi
     public uint[] AnsiPalette { get; private set; } = new uint[16];
     public string CurrentTheme { get; private set; } = "";
 
+    internal string RightClickAction { get; private set; } = "context-menu";
+
     // Terminal settings snapshot (for settings UI to display current values).
     public string CursorStyle { get; private set; } = "block";
     public bool CursorBlink { get; private set; }
@@ -1698,6 +1700,7 @@ internal sealed partial class ConfigService : IConfigService, Ghostty.Core.Profi
         ReloadEnvironment = GetBool("reload-env", whenNotFound: true);
         ConfiguredCommand = ReadConfiguredCommand();
         ConfiguredInitialCommand = ReadConfiguredInitialCommand();
+        RightClickAction = GetString("right-click-action", "context-menu");
         // windows-settings-ui is a fork-added Zig field, so libghostty
         // parses it and there is no unknown-field diagnostic to suppress;
         // that is why it is deliberately absent from WindowsOnlyKeys. It

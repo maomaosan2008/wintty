@@ -2627,9 +2627,8 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
             return;
         }
 
-        // Right-click: if the running program has captured the mouse (vim,
-        // tmux mouse mode), forward the button so the program handles it.
-        // Otherwise suppress forwarding and open our context menu on release.
+        // The WinUI menu owns the gesture only in context-menu mode and
+        // when the running program has not captured the mouse.
         if (props.PointerUpdateKind == PointerUpdateKind.RightButtonPressed
             && BeginRightClickMenu())
         {
@@ -2641,16 +2640,17 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     }
 
     /// <summary>
-    /// The right-press half of the context-menu gesture: arm the menu unless
-    /// the running program has captured the mouse, in which case the button
-    /// belongs to it and false sends it on.
+    /// Arm the WinUI menu for this press when configured and the mouse is
+    /// free. Otherwise both events go to libghostty for the configured action
+    /// or mouse reporting.
     /// </summary>
     private bool BeginRightClickMenu()
     {
-        if (_surface.Handle == IntPtr.Zero || NativeMethods.SurfaceMouseCaptured(_surface))
-            return false;
-        _rightButtonOpensMenu = true;
-        return true;
+        var action = App.ConfigService?.RightClickAction ?? "context-menu";
+        _rightButtonOpensMenu = _surface.Handle != IntPtr.Zero
+            && action == "context-menu"
+            && !NativeMethods.SurfaceMouseCaptured(_surface);
+        return _rightButtonOpensMenu;
     }
 
     /// <summary>

@@ -771,6 +771,28 @@ public class TestSeamWiringTests
         Assert.Equal("opName", seam.Method("ExecuteAsync").Call("RunOnUiThreadAsync").Arg(1));
     }
 
+    [Fact]
+    public void RightClickMenu_ArmsOnlyForTheConfiguredMenuAction()
+    {
+        var config = ShellSource.Load("Services.ConfigService.cs");
+        var configuredAction = Assert.Single(
+            config.Method("ReadFlagsCore").AssignsTo("RightClickAction"));
+        Assert.Equal(
+            "GetString(\"right-click-action\", \"context-menu\")",
+            configuredAction.Right.ToString());
+
+        var terminal = ShellSource.Load("Controls.TerminalControl.xaml.cs");
+        var press = terminal.Method("BeginRightClickMenu");
+        Assert.Contains("App.ConfigService?.RightClickAction ?? \"context-menu\"", press.ToString());
+        var menuFlag = Assert.Single(press.AssignsTo("_rightButtonOpensMenu"));
+        var expected = SyntaxFactory.ParseExpression("""
+            _surface.Handle != IntPtr.Zero
+                && action == "context-menu"
+                && !NativeMethods.SurfaceMouseCaptured(_surface)
+            """);
+        Assert.True(SyntaxFactory.AreEquivalent(expected, menuFlag.Right), menuFlag.ToString());
+    }
+
     /// <summary>
     /// The menu, scroll, overview-key and search-key ops stand in for a
     /// right-click, a wheel and two keys, so what they must not do is grow a
