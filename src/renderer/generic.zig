@@ -3802,7 +3802,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // We also reset our padding extension depending on the screen type
                 switch (self.config.padding_color) {
-                    .background => {},
+                    .background => self.uniforms.padding_extend = .{},
 
                     // For extension, assume we are extending in all directions.
                     // For "extend" this may be disabled due to heuristics below.
@@ -4107,22 +4107,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .background, .@"extend-always" => {},
 
                 // Apply heuristics for padding extension.
-                .extend => if (y == 0) {
-                    self.uniforms.padding_extend.up = !rowNeverExtendBg(
+                .extend => if (y == 0 or y == self.cells.size.rows - 1) {
+                    const extend = !rowNeverExtendBg(
                         row,
                         cells_raw,
                         cells_style,
                         &state.colors.palette,
                         state.colors.background,
                     );
-                } else if (y == self.cells.size.rows - 1) {
-                    self.uniforms.padding_extend.down = !rowNeverExtendBg(
-                        row,
-                        cells_raw,
-                        cells_style,
-                        &state.colors.palette,
-                        state.colors.background,
-                    );
+                    if (y == 0) self.uniforms.padding_extend.up = extend;
+                    if (y == self.cells.size.rows - 1) self.uniforms.padding_extend.down = extend;
                 },
             }
 

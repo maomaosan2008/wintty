@@ -93,9 +93,6 @@ uint2 unpack_grid_size()
     return uint2(grid_size_packed & 0xFFFFu, (grid_size_packed >> 16u) & 0xFFFFu);
 }
 
-// padding_extend is currently unused: CellBgPS clamps to the nearest edge
-// cell because the blend state does not reliably composite transparent
-// pixels on non-extended padding.
 bool padding_extend_left()  { return (padding_extend_packed & EXTEND_LEFT)  != 0u; }
 bool padding_extend_right() { return (padding_extend_packed & EXTEND_RIGHT) != 0u; }
 bool padding_extend_up()    { return (padding_extend_packed & EXTEND_UP)    != 0u; }
@@ -268,23 +265,16 @@ float4 CellBgPS(FullScreenVSOut input) : SV_TARGET
 
     uint2 gs = unpack_grid_size();
 
-    // Clamp out-of-bounds grid positions to the nearest edge cell.
-    //
-    // Metal and OpenGL return transparent here (unless padding_extend is
-    // set) and rely on alpha blending to let the bg_color pass show
-    // through.  The blend state does not reliably composite
-    // transparent pixels, so we always clamp to the edge cell.  This
-    // also avoids a visible color mismatch when the terminal sets per-
-    // cell backgrounds (e.g. cmd.exe) that differ from bg_color.
-    if (grid_pos.x < 0)
-        grid_pos.x = 0;
-    else if (grid_pos.x >= (int)gs.x)
-        grid_pos.x = (int)gs.x - 1;
+    // The previous pass already drew the background color or image.
+    // Leave it intact in padding unless every crossed edge extends.
+    if (gs.x == 0u || gs.y == 0u ||
+        (grid_pos.x < 0 && !padding_extend_left()) ||
+        (grid_pos.x >= (int)gs.x && !padding_extend_right()) ||
+        (grid_pos.y < 0 && !padding_extend_up()) ||
+        (grid_pos.y >= (int)gs.y && !padding_extend_down()))
+        discard;
 
-    if (grid_pos.y < 0)
-        grid_pos.y = 0;
-    else if (grid_pos.y >= (int)gs.y)
-        grid_pos.y = (int)gs.y - 1;
+    grid_pos = clamp(grid_pos, int2(0, 0), int2(gs) - 1);
 
     uint idx = (uint)grid_pos.y * gs.x + (uint)grid_pos.x;
     float4 bg = load_color(cell_bg_colors[idx]);
