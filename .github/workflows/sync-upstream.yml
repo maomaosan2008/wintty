@@ -70,17 +70,17 @@ jobs:
         if: steps.merge.outputs.candidate != ''
         run: dotnet build windows/Ghostty.sln -c Release /p:Platform=x64 /p:RestoreLockedMode=true
 
-      - name: Check right-click regression
+      - name: Check pointer menu regression
         if: steps.merge.outputs.candidate != ''
         shell: pwsh
         run: |
           dotnet test windows/Ghostty.Tests/Ghostty.Tests.csproj -c Release --no-build --no-restore /p:Platform=x64 `
-            --filter 'FullyQualifiedName=Ghostty.Tests.Wiring.TestSeamWiringTests.RightClickMenu_ArmsOnlyForTheConfiguredMenuAction' `
-            --logger 'trx;LogFileName=right-click.trx' --results-directory $env:RUNNER_TEMP
+            --filter 'FullyQualifiedName=Ghostty.Tests.Wiring.TestSeamWiringTests.PointerMenu_ArmsOnlyForConfiguredActions' `
+            --logger 'trx;LogFileName=pointer-menu.trx' --results-directory $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = [xml](Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'right-click.trx'))
+          $result = [xml](Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'pointer-menu.trx'))
           if ([int]$result.TestRun.ResultSummary.Counters.passed -lt 1) {
-            throw 'The right-click regression test did not run successfully.'
+            throw 'The pointer menu regression test did not run successfully.'
           }
 
       - name: Bundle validated commit

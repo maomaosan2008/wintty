@@ -2731,6 +2731,7 @@ keybind: Keybinds = .{},
 ///   * `primary-paste` - Paste from the selection clipboard on Linux.
 ///      Does nothing on macOS.
 ///   * `clipboard-paste` - Paste from the system clipboard.
+///   * `context-menu` - Show the context menu on Windows.
 ///   * `ignore` - Do nothing, ignore the middle click.
 ///
 /// The default value is `primary-paste`.
@@ -10847,6 +10848,9 @@ pub const MiddleClickAction = enum {
     @"primary-paste",
     /// Paste from the standard clipboard.
     @"clipboard-paste",
+
+    /// Shows the context menu on Windows.
+    @"context-menu",
 
     /// No action is taken on middle click.
     ignore,

@@ -102,11 +102,16 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal bool HasSelection =>
         _surface.Handle != IntPtr.Zero && NativeMethods.SurfaceHasSelection(_surface);
 
-    // Set on a right-button press that we are NOT forwarding to libghostty
-    // (because the program has not captured the mouse, so the click opens our
-    // context menu instead). Consumed by the matching release so we never
-    // forward a half-pair (press without release, or vice versa) to libghostty.
-    private bool _rightButtonOpensMenu;
+    [Flags]
+    private enum MenuButton
+    {
+        None = 0,
+        Right = 1,
+        Middle = 2,
+    }
+
+    // Presses reserved for the menu. Each matching release is consumed too.
+    private MenuButton _pendingMenuButtons;
 
     // Handles ------------------------------------------------------------
 
@@ -759,8 +764,8 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     internal bool? TestSeamRightClick()
     {
         if (ActualWidth <= 0 || ActualHeight <= 0) return null;
-        return BeginRightClickMenu()
-            && CompleteRightClickMenu(new Windows.Foundation.Point(ActualWidth / 2, ActualHeight / 2));
+        return BeginPointerMenu(MenuButton.Right)
+            && CompletePointerMenu(MenuButton.Right, new Windows.Foundation.Point(ActualWidth / 2, ActualHeight / 2));
     }
 
     /// <summary>
@@ -2163,6 +2168,7 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         _customShaderUtf8 = IntPtr.Zero;
 
         _surface = default;
+        _pendingMenuButtons = MenuButton.None;
         _workingDirectoryUtf8 = IntPtr.Zero;
         _commandUtf8 = IntPtr.Zero;
         _initialInputUtf8 = IntPtr.Zero;
@@ -2629,8 +2635,8 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
 
         // The WinUI menu owns the gesture only in context-menu mode and
         // when the running program has not captured the mouse.
-        if (props.PointerUpdateKind == PointerUpdateKind.RightButtonPressed
-            && BeginRightClickMenu())
+        var menuButton = GetMenuButton(props.PointerUpdateKind);
+        if (menuButton != MenuButton.None && BeginPointerMenu(menuButton))
         {
             e.Handled = true;
             return;
@@ -2639,29 +2645,32 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         SendMouseButton(e, GhosttyMouseState.Press);
     }
 
-    /// <summary>
-    /// Arm the WinUI menu for this press when configured and the mouse is
-    /// free. Otherwise both events go to libghostty for the configured action
-    /// or mouse reporting.
-    /// </summary>
-    private bool BeginRightClickMenu()
+    private static MenuButton GetMenuButton(PointerUpdateKind kind) => kind switch
     {
-        var action = App.ConfigService?.RightClickAction ?? "context-menu";
-        _rightButtonOpensMenu = _surface.Handle != IntPtr.Zero
-            && action == "context-menu"
-            && !NativeMethods.SurfaceMouseCaptured(_surface);
-        return _rightButtonOpensMenu;
+        PointerUpdateKind.RightButtonPressed or PointerUpdateKind.RightButtonReleased => MenuButton.Right,
+        PointerUpdateKind.MiddleButtonPressed or PointerUpdateKind.MiddleButtonReleased => MenuButton.Middle,
+        _ => MenuButton.None,
+    };
+
+    private bool BeginPointerMenu(MenuButton button)
+    {
+        // Clear a pending press if its release landed outside the pane.
+        _pendingMenuButtons &= ~button;
+        var action = button == MenuButton.Right
+            ? App.ConfigService?.RightClickAction ?? "context-menu"
+            : App.ConfigService?.MiddleClickAction;
+        if (action != "context-menu" || _surface.Handle == IntPtr.Zero
+            || NativeMethods.SurfaceMouseCaptured(_surface))
+            return false;
+
+        _pendingMenuButtons |= button;
+        return true;
     }
 
-    /// <summary>
-    /// The right-release half: open the menu at <paramref name="position"/>
-    /// if the press armed it, consuming the flag. False when nothing was
-    /// armed, so the release goes to libghostty as usual.
-    /// </summary>
-    private bool CompleteRightClickMenu(Windows.Foundation.Point position)
+    private bool CompletePointerMenu(MenuButton button, Windows.Foundation.Point position)
     {
-        if (!_rightButtonOpensMenu) return false;
-        _rightButtonOpensMenu = false;
+        if ((_pendingMenuButtons & button) == MenuButton.None) return false;
+        _pendingMenuButtons &= ~button;
         ContextMenuRequested?.Invoke(this, position);
         return true;
     }
@@ -2688,15 +2697,9 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
     {
         if (BubbledFromChild(sender, e)) return;
 
-        // Complete the suppressed right-click on its matching right-release,
-        // opening the menu so it feels like a normal Windows right-click. We
-        // consume the flag ONLY on the right-release: an unrelated release (or
-        // a right-release that never arrives because the pointer left the
-        // panel) must not clear it early and forward an orphan button to
-        // libghostty. A stale flag self-heals on the next right-press.
-        if (e.GetCurrentPoint(Panel).Properties.PointerUpdateKind
-               == PointerUpdateKind.RightButtonReleased
-            && CompleteRightClickMenu(e.GetCurrentPoint(this).Position))
+        var menuButton = GetMenuButton(e.GetCurrentPoint(Panel).Properties.PointerUpdateKind);
+        if (menuButton != MenuButton.None
+            && CompletePointerMenu(menuButton, e.GetCurrentPoint(this).Position))
         {
             e.Handled = true;
             return;

@@ -5662,9 +5662,9 @@ pub fn mouseButtonCallback(
         }
     }
 
-    // Middle-click action, either ignore, or paste from clipboard or paste from the selection clipboard if supported.
+    // The Windows host handles the middle-click context menu.
     if (button == .middle and action == .press) switch (self.config.middle_click_action) {
-        .ignore => {},
+        .ignore, .@"context-menu" => {},
         .@"clipboard-paste" => {
             _ = try self.startClipboardRequest(.standard, .{ .paste = .standard });
         },

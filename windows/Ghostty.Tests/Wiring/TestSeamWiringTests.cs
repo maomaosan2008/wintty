@@ -772,25 +772,36 @@ public class TestSeamWiringTests
     }
 
     [Fact]
-    public void RightClickMenu_ArmsOnlyForTheConfiguredMenuAction()
+    public void PointerMenu_ArmsOnlyForConfiguredActions()
     {
-        var config = ShellSource.Load("Services.ConfigService.cs");
-        var configuredAction = Assert.Single(
-            config.Method("ReadFlagsCore").AssignsTo("RightClickAction"));
+        var config = ShellSource.Load("Services.ConfigService.cs").Method("ReadFlagsCore");
         Assert.Equal(
             "GetString(\"right-click-action\", \"context-menu\")",
-            configuredAction.Right.ToString());
+            Assert.Single(config.AssignsTo("RightClickAction")).Right.ToString());
+        Assert.Equal(
+            "GetString(\"middle-click-action\", \"primary-paste\")",
+            Assert.Single(config.AssignsTo("MiddleClickAction")).Right.ToString());
 
         var terminal = ShellSource.Load("Controls.TerminalControl.xaml.cs");
-        var press = terminal.Method("BeginRightClickMenu");
+        var buttons = terminal.Method("GetMenuButton").ToString();
+        Assert.Contains("RightButtonPressed or PointerUpdateKind.RightButtonReleased => MenuButton.Right", buttons);
+        Assert.Contains("MiddleButtonPressed or PointerUpdateKind.MiddleButtonReleased => MenuButton.Middle", buttons);
+
+        var press = terminal.Method("BeginPointerMenu");
         Assert.Contains("App.ConfigService?.RightClickAction ?? \"context-menu\"", press.ToString());
-        var menuFlag = Assert.Single(press.AssignsTo("_rightButtonOpensMenu"));
+        Assert.Contains("App.ConfigService?.MiddleClickAction", press.ToString());
+        var gate = Assert.Single(press.DescendantNodes().OfType<IfStatementSyntax>());
         var expected = SyntaxFactory.ParseExpression("""
-            _surface.Handle != IntPtr.Zero
-                && action == "context-menu"
-                && !NativeMethods.SurfaceMouseCaptured(_surface)
+            action != "context-menu" || _surface.Handle == IntPtr.Zero
+                || NativeMethods.SurfaceMouseCaptured(_surface)
             """);
-        Assert.True(SyntaxFactory.AreEquivalent(expected, menuFlag.Right), menuFlag.ToString());
+        Assert.True(SyntaxFactory.AreEquivalent(expected, gate.Condition), gate.ToString());
+        Assert.Contains("_pendingMenuButtons &= ~button", press.ToString());
+        Assert.Contains("_pendingMenuButtons |= button", press.ToString());
+
+        var release = terminal.Method("CompletePointerMenu").ToString();
+        Assert.Contains("(_pendingMenuButtons & button) == MenuButton.None", release);
+        Assert.Contains("_pendingMenuButtons &= ~button", release);
     }
 
     /// <summary>
@@ -838,13 +849,13 @@ public class TestSeamWiringTests
         // gate or flag breaks both.
         var terminal = ShellSource.Load("Controls.TerminalControl.xaml.cs");
         var rightClick = terminal.Method("TestSeamRightClick");
-        Assert.Single(rightClick.Calls("BeginRightClickMenu"));
-        Assert.Single(rightClick.Calls("CompleteRightClickMenu"));
-        Assert.Single(terminal.Method("OnPointerPressed").Calls("BeginRightClickMenu"));
-        Assert.Single(terminal.Method("OnPointerReleased").Calls("CompleteRightClickMenu"));
+        Assert.Equal("MenuButton.Right", rightClick.Call("BeginPointerMenu").Arg(0));
+        Assert.Equal("MenuButton.Right", rightClick.Call("CompletePointerMenu").Arg(0));
+        Assert.Equal("menuButton", terminal.Method("OnPointerPressed").Call("BeginPointerMenu").Arg(0));
+        Assert.Equal("menuButton", terminal.Method("OnPointerReleased").Call("CompletePointerMenu").Arg(0));
         Assert.Contains("NativeMethods.SurfaceMouseCaptured",
-            terminal.Method("BeginRightClickMenu").ToString());
-        var raise = terminal.Method("CompleteRightClickMenu").Call("ContextMenuRequested?.Invoke");
+            terminal.Method("BeginPointerMenu").ToString());
+        var raise = terminal.Method("CompletePointerMenu").Call("ContextMenuRequested?.Invoke");
         Assert.Equal("position", raise.Arg(1));
         // Three sites raise the pane menu: the pointer release carries a
         // position; the keyboard invocation and the IME sink's own context
@@ -913,7 +924,7 @@ public class TestSeamWiringTests
         }
         foreach (var (file, member) in new (ShellSource, string)[]
         {
-            (terminal, "BeginRightClickMenu"), (terminal, "CompleteRightClickMenu"),
+            (terminal, "BeginPointerMenu"), (terminal, "CompletePointerMenu"),
             (overview, "HandleKey"), (searchBar, "HandleNeedleKey"),
         })
         {
