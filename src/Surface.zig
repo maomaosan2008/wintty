@@ -1719,6 +1719,18 @@ fn restartChildInner(self: *Surface) !bool {
     // color, bell) instead of spending its fail-fast budget.
     self.io.terminal_stream.handler.teardown.store(false, .release);
 
+    // A restart brings a new pseudoconsole, so the previous child's reply
+    // budget goes with it: a program that queries as it starts must not
+    // inherit an empty budget or the last run's refused-query count. This is
+    // the only place the budget is refilled; a deep idle deliberately does
+    // not, because a quiet child causes one and could then refill a bound
+    // that exists to cap what a child can type into the console.
+    {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        self.io.terminal_stream.handler.resetReplyBudget();
+    }
+
     self.io.mailbox.deinit(alloc);
     self.io.mailbox = run.mailbox;
 
@@ -2591,9 +2603,11 @@ fn searchCallback_(
 /// The renderer state mutex MUST NOT be held.
 fn modsChanged(self: *Surface, mods: input.Mods) void {
     // The only place we keep track of mods currently is on the mouse.
-    if (!self.mouse.mods.equal(mods)) {
-        // The mouse mods only contain binding modifiers since we don't
-        // want caps/num lock or sided modifiers to affect the mouse.
+    // The mouse mods only contain binding modifiers since we don't
+    // want caps/num lock or sided modifiers to affect the mouse, so
+    // we compare binding mods too. Otherwise every key press with
+    // num lock on would look like a mods change.
+    if (!self.mouse.mods.equal(mods.binding())) {
         self.mouse.mods = mods.binding();
 
         // We also need to update the renderer so it knows if it should
@@ -4143,8 +4157,9 @@ pub fn keyCallback(
     }
 
     // If our mouse modifiers change we may need to change our
-    // link highlight state.
-    if (!self.mouse.mods.equal(event.mods)) mouse_mods: {
+    // link highlight state. The mouse mods are binding mods only,
+    // see modsChanged.
+    if (!self.mouse.mods.equal(event.mods.binding())) mouse_mods: {
         // Update our modifiers, this will update mouse mods too
         self.modsChanged(event.mods);
 

@@ -30,6 +30,7 @@ const Collection = font.Collection;
 const Face = font.Face;
 const Glyph = font.Glyph;
 const Library = font.Library;
+const DeferredFace = font.DeferredFace;
 const Metrics = font.Metrics;
 const Presentation = font.Presentation;
 const Style = font.Style;
@@ -37,6 +38,17 @@ const RenderOptions = font.Glyph.RenderOptions;
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.font_shared_grid);
+
+/// Source of the unique `id` assigned to each grid in `init`. This is a
+/// usize rather than a u64 because not all targets support 64-bit atomics.
+var next_id: std.atomic.Value(usize) = .init(1);
+
+/// Identifies this grid instance. It is taken from a process-wide counter
+/// (starting at 1) each time a grid is created, so a grid created later at the
+/// same memory address as a freed one gets a different value. That makes it
+/// usable to decide whether a cache built from one grid is still valid for
+/// another. It does not change after `init`.
+id: usize,
 
 /// Cache for codepoints to font indexes in a group.
 codepoints: std.HashMapUnmanaged(CodepointKey, ?Collection.Index, CodepointKey.Context, 80) = .{},
@@ -95,6 +107,7 @@ pub fn init(
     errdefer atlas_color.deinit(alloc);
 
     var result: SharedGrid = .{
+        .id = next_id.fetchAdd(1, .monotonic),
         .resolver = resolver,
         .atlas_grayscale = atlas_grayscale,
         .atlas_color = atlas_color,
@@ -201,10 +214,38 @@ pub fn getIndex(
         // because getFace doesn't work with special fonts.
         if (idx.special() != null) break :preload;
 
-        // Load the face in case its deferred. If this fails then we would've
-        // failed to load it in the future anyways so we want to undo all
-        // the caching we did.
-        _ = try self.resolver.collection.getFace(idx);
+        // Load the face in case its deferred. The errors listed below
+        // mean the face has no file we can open or read, so it never will
+        // load: treat the codepoint as having no font and cache that.
+        // Returning the error would make the caller drop everything around
+        // this codepoint (the renderer clears the whole row) and retry the
+        // same failing load on every frame. Anything else, running out of
+        // memory included, is returned and the errdefer above forgets this
+        // lookup.
+        //
+        // The switch is over anyerror because the error set depends on the
+        // font backend: the fontconfig errors exist only with fontconfig,
+        // FontHasNoFile and FontPathCantDecode only with CoreText, and a
+        // prong naming an error outside the set does not compile.
+        _ = self.resolver.collection.getFace(idx) catch |err| switch (@as(anyerror, err)) {
+            error.FontconfigNoMatch,
+            error.FontconfigTypeMismatch,
+            error.FontconfigNoId,
+            error.FontHasNoFile,
+            error.FontPathCantDecode,
+            error.CannotOpenResource,
+            error.UnknownFileFormat,
+            error.InvalidFileFormat,
+            => {
+                log.warn(
+                    "unable to load face for codepoint={X} err={}",
+                    .{ cp, err },
+                );
+                gop.value_ptr.* = null;
+                return null;
+            },
+            else => return err,
+        };
     }
 
     return value;
@@ -273,6 +314,10 @@ pub const RenderGlyphError = error{
     ArrayTooLarge,
     AtlasFull,
     BadArgument,
+    /// A bitmap's rows are not tightly packed at the atlas' pixel depth, so
+    /// copying it into the atlas would read the wrong bytes. Distinct from
+    /// `WrongAtlas`, which means the pixel mode does not fit the atlas.
+    BadBitmapPitch,
     BbxTooBig,
     BitmapHandlingError,
     CMapTableMissing,
@@ -673,6 +718,58 @@ test getIndex {
     }
 }
 
+test "getIndex: face that fails to load is treated as no font" {
+    // Fontconfig can hand back a match whose charset claims a codepoint but
+    // which has no file to load. Choosing that face for the codepoint must
+    // not turn into an error: the renderer would drop the whole row and
+    // retry the load on every frame.
+    if (comptime font.options.backend != .fontconfig_freetype) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const fontconfig = @import("fontconfig");
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = try testGrid(.normal, alloc, lib);
+    defer grid.deinit(alloc);
+
+    // U+1F17C NEGATIVE SQUARED LATIN CAPITAL LETTER M, which the primary
+    // font does not have.
+    const cp = 0x1F17C;
+
+    const pat = fontconfig.Pattern.create();
+    {
+        const cs = fontconfig.CharSet.create();
+        defer cs.destroy();
+        try testing.expect(cs.addChar(cp));
+        try testing.expect(pat.add(.charset, .{ .char_set = cs }, false));
+    }
+    try testing.expect(pat.add(.lang, .{ .string = "en" }, false));
+    var deferred: DeferredFace = .{ .fc = .{
+        .pattern = pat,
+        .charset = (try pat.get(.charset, 0)).char_set,
+        .langset = try pat.get(.lang, 0),
+        .variations = &.{},
+    } };
+    _ = grid.resolver.collection.addDeferred(alloc, deferred, .{
+        .style = .regular,
+        .fallback = true,
+        .size_adjustment = .none,
+    }) catch |err| {
+        deferred.deinit();
+        return err;
+    };
+
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+
+    // The miss is cached rather than retried.
+    const key = CodepointKey.from(.{ .style = .regular, .codepoint = cp, .presentation = null });
+    try testing.expectEqual(@as(??Collection.Index, @as(?Collection.Index, null)), grid.codepoints.get(key));
+    try testing.expectEqual(null, try grid.getIndex(alloc, cp, .regular, null));
+}
+
 test "renderGlyph error after cache insert rolls back cache entry" {
     // This test verifies that when renderGlyph fails after inserting a cache
     // entry (via getOrPut), the errdefer properly removes the entry, preventing
@@ -815,5 +912,147 @@ test "init error" {
             error.OutOfMemory,
             init(alloc, resolver),
         );
+    }
+}
+
+test "renderGlyph routes a glyph with color layers to the color atlas" {
+    // This is the path a cell takes in the renderer: the grid asks the face
+    // whether the glyph is color, picks the atlas from the answer, applies
+    // the emoji constraint and renders. A face that reports color but then
+    // fails to render into the color atlas draws nothing, which is how
+    // Windows color emoji went invisible (#1498).
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = grid: {
+        var c = Collection.init();
+        c.load_options = .{ .library = lib };
+        added: {
+            // Until the resolver takes it, the collection is ours alone.
+            errdefer c.deinit(alloc);
+            _ = try c.add(alloc, try .init(
+                lib,
+                font.embedded.twemojiMozilla(),
+                .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } },
+            ), .{
+                .style = .regular,
+                .fallback = true,
+                .size_adjustment = .none,
+            });
+            break :added;
+        }
+        var r: CodepointResolver = .{ .collection = c };
+        // From here the resolver owns the collection.
+        errdefer r.deinit(alloc);
+        break :grid try init(alloc, r);
+    };
+    defer grid.deinit(alloc);
+
+    const idx = (try grid.getIndex(alloc, 0x1F602, .regular, null)).?;
+
+    const glyph_index = glyph_index: {
+        grid.lock.lockSharedUncancelable(testing.io);
+        defer grid.lock.unlockShared(testing.io);
+        const face = try grid.resolver.collection.getFace(idx);
+        break :glyph_index face.glyphIndex(0x1F602).?;
+    };
+
+    const render = try grid.renderGlyph(alloc, idx, glyph_index, .{
+        .grid_metrics = grid.metrics,
+    });
+
+    // The grid chose the color atlas for it...
+    try testing.expectEqual(.emoji, render.presentation);
+    const glyph = render.glyph;
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+
+    // ...and the pixels there are color, not gray stored as BGRA.
+    const atlas = &grid.atlas_color;
+    var found_color = false;
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            const px = atlas.data[((glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x) * 4 ..][0..4];
+            if (px[3] == 0) continue;
+            if (px[0] != px[1] or px[1] != px[2]) {
+                found_color = true;
+                break;
+            }
+        }
+        if (found_color) break;
+    }
+    try testing.expect(found_color);
+}
+
+test "renderGlyph routes a text glyph to the grayscale atlas" {
+    // The other half of the routing the colour test pins: a glyph the face
+    // does not report as colour goes to the grayscale atlas. A hardcoded
+    // presentation fails one of the two.
+    if (comptime @import("terminal_options").artifact == .lib) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var lib = try Library.init(alloc);
+    defer lib.deinit();
+
+    var grid = grid: {
+        var c = Collection.init();
+        c.load_options = .{ .library = lib };
+        added: {
+            // Until the resolver takes it, the collection is ours alone.
+            errdefer c.deinit(alloc);
+            _ = try c.add(alloc, try .init(
+                lib,
+                font.embedded.regular,
+                .{ .size = .{ .points = 12, .xdpi = 96, .ydpi = 96 } },
+            ), .{
+                .style = .regular,
+                .fallback = true,
+                .size_adjustment = .none,
+            });
+            break :added;
+        }
+        var r: CodepointResolver = .{ .collection = c };
+        // From here the resolver owns the collection.
+        errdefer r.deinit(alloc);
+        break :grid try init(alloc, r);
+    };
+    defer grid.deinit(alloc);
+
+    const idx = (try grid.getIndex(alloc, 'A', .regular, null)).?;
+
+    const glyph_index = glyph_index: {
+        grid.lock.lockSharedUncancelable(testing.io);
+        defer grid.lock.unlockShared(testing.io);
+        const face = try grid.resolver.collection.getFace(idx);
+        break :glyph_index face.glyphIndex('A').?;
+    };
+
+    const render = try grid.renderGlyph(alloc, idx, glyph_index, .{
+        .grid_metrics = grid.metrics,
+    });
+
+    try testing.expectEqual(.text, render.presentation);
+    const glyph = render.glyph;
+    try testing.expect(glyph.width > 0 and glyph.height > 0);
+
+    // The ink is in the grayscale atlas...
+    const atlas = &grid.atlas_grayscale;
+    var inked = false;
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            if (atlas.data[(glyph.atlas_y + y) * atlas.size + glyph.atlas_x + x] != 0) inked = true;
+        }
+    }
+    try testing.expect(inked);
+
+    // ...and the color atlas never saw it.
+    for (grid.atlas_color.data) |v| {
+        try testing.expectEqual(@as(u8, 0), v);
     }
 }

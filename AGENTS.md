@@ -14,8 +14,13 @@ build` is never the way here.
     compilation.
 - **Test (Zig):** `just test`
   - Prefer to run targeted tests with `-Dtest-filter` because the full
-    test suite is slow to run: `just test-full -Dtest-filter=<test name>`
-- **Test filter (Zig)**: `just test-full -Dtest-filter=<test name>`
+    test suite is slow to run. `just test-full` takes no arguments, so
+    a filtered run goes through the lane directly:
+    `incoda run --queue wintty-build --pty=false --reason "<what>" --wait 39m -- zig build test -Dapp-runtime=none "-Dversion-string=0.0.0-test" "-Dtest-filter=<test name>" --summary all`
+    Quote the dotted flags. The recipe body runs under `pwsh -Command`,
+    which splits an unquoted value at its first dot.
+  - The filter is a substring match on qualified test names and narrows
+    which named tests compile in, so confirm the test you meant ran.
 - **Formatting (Zig)**: `zig fmt .`
 - **Formatting (Swift)**: `swiftlint lint --strict --fix`
 - **Formatting (other)**: `prettier -w .`
@@ -24,8 +29,9 @@ build` is never the way here.
 
 - Build: `just build-dll` (the lane recipe)
 - Build WASM: `incoda run --queue wintty-build --reason "libghostty-vt wasm" -- zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall`
-- Test: `just test-lib-vt` (`-Dtest-filter=<filter>` goes through the recipe's ARGS)
-  - Prefer this when the change is in a libghostty-vt file
+- Test: `just test-lib-vt`, preferred when the change is in a libghostty-vt
+  file. It takes no arguments either; for a filter use the lane form above
+  with `test-lib-vt` in place of `test`.
 - Test on FreeBSD (in a QEMU VM): see `.github/scripts/freebsd-vm/vm.sh help`
 - All C enums in `include/ghostty/vt/` must have a `_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE`
   sentinel as the last entry to force int enum sizing (pre-C23 portability).
@@ -121,8 +127,10 @@ Who takes which lane:
 - The heavy recipes take the lane THEMSELVES on Windows: `just test`, every
   `test-*` recipe, `test-win`, `build-dll`, `build-dll-release`, `build-win`,
   `build-win-release`, `test-examples`, `release-gate-check`, `signoff` and
-  `default` queue on `wintty-build` through the justfile's `_lane` wrapper
-  and refuse to run without incoda. Call them BARE. An outer
+  `default` queue on `wintty-build` through the justfile's `_lane` wrapper.
+  Call them BARE. When incoda is absent or its `wintty-build` lane is not
+  usable, they print one warning and run the same command with no lane; the
+  guard lets that warned run through. An outer
   `incoda run --queue wintty-build -- just test` still works: the nested
   wrapper passes through on the held key. The `[unix]` bodies are unchanged,
   so a Linux or macOS host runs the plain recipes. `just signoff` itself
@@ -149,9 +157,12 @@ Who takes which lane:
   process is up. That window is a hazard no lane covers: the justfile
   harnesses check for it before building, and most harnesses refuse to
   start beside it, so close it before queueing one.
-- The harness recipes and `run-win` refuse to run without incoda on PATH or
-  in its installer's location (`%LOCALAPPDATA%\Programs\incoda`), naming
-  the install. On this machine that is not optional.
+- The harness recipes and `run-win` look for incoda on PATH or in its
+  installer's location (`%LOCALAPPDATA%\Programs\incoda`). A missing install,
+  a missing or closed queue, or a queue incoda has not linked to its pools
+  all print one warning naming what is unusable; the command then runs with
+  no lane. On the development machine the three lanes are configured, so the
+  runs take the lanes described above.
 - Anything else under `windows/scripts/` that launches a window goes under
   `wintty-desktop`; anything timing-sensitive enough to fail on a loaded
   machine goes under the exclusive pair above.

@@ -1314,9 +1314,14 @@ internal sealed partial class VerticalTabStrip : UserControl
     /// This is the same fact <c>UpdateSelectionRow</c> already spends on the
     /// selection fill's fourth stroke ("a square meets nothing"), asked
     /// where the cover can hear it.
+    ///
+    /// The property is declared non-null, but <c>TabManager</c> backs its value
+    /// with <c>null!</c>, so that is a promise rather than a fact. The lookup
+    /// indexes the row dictionaries by key, and a dictionary rejects a null
+    /// one, so a missing tab is settled here instead of being handed over.
     /// </summary>
     internal bool ActiveRowMeetsThePane
-        => RowElementOf(_manager.ActiveTab) is not VerticalTabPinnedRow;
+        => _manager.ActiveTab is { } tab && RowElementOf(tab) is not VerticalTabPinnedRow;
 
     /// <summary>Raised whenever the selection row moves, resizes, or hides.</summary>
     internal event Action? SelectionRowChanged;
@@ -6100,6 +6105,25 @@ internal sealed partial class VerticalTabStrip : UserControl
         => _items.TryGetValue(tab, out var item)
            && item.Content is VerticalTabNavRow row
             ? (row.TestSeamRenderedTitle, row.TestSeamRenderedTooltip, item.Icon, row.TestSeamShowsHomeGlyph)
+            : null;
+
+    /// <summary>
+    /// The status glyph the tab's own row is drawing, whether it shows, and
+    /// the word an assistive client reads beside it. Null when the tab has
+    /// no body row (it lives on the pinned shelf).
+    /// </summary>
+    internal (string Glyph, bool Shown, string Name)? TestSeamRenderedStatus(TabModel tab)
+        => _items.TryGetValue(tab, out var item)
+           && item.Content is VerticalTabNavRow row
+            ? (row.TestSeamStatusGlyph, row.TestSeamStatusShown, row.TestSeamStatusName)
+            : null;
+
+    /// <summary>
+    /// The same three, from the pinned square.
+    /// </summary>
+    internal (string Glyph, bool Shown, string Name)? TestSeamPinnedStatus(TabModel tab)
+        => _pinnedRows.TryGetValue(tab, out var row)
+            ? (row.TestSeamStatusGlyph, row.TestSeamStatusShown, row.TestSeamStatusName)
             : null;
 
 
