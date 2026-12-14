@@ -7881,24 +7881,10 @@ fn completeClipboardPaste(
         break :encode_opts opts;
     };
 
-    // Encode the data. In most cases this doesn't require any
-    // copies, so we optimize for that case.
-    var data_duped: ?[]u8 = null;
-    const vecs = input.paste.encode(data, encode_opts) catch |err| switch (err) {
-        error.MutableRequired => vecs: {
-            const buf: []u8 = try self.alloc.dupe(u8, data);
-            errdefer self.alloc.free(buf);
-            data_duped = buf;
-            break :vecs input.paste.encode(buf, encode_opts);
-        },
-    };
-    defer if (data_duped) |v| {
-        // This code path means the data did require a copy and mutation.
-        // We must free it.
-        self.alloc.free(v);
-    };
+    const encoded = try input.paste.encodeClipboardText(self.alloc, data, encode_opts);
+    defer if (encoded.allocation) |buf| self.alloc.free(buf);
 
-    for (vecs) |vec| if (vec.len > 0) {
+    for (encoded.vecs) |vec| if (vec.len > 0) {
         self.queueIo(try termio.Message.writeReq(
             self.alloc,
             vec,

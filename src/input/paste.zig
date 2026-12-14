@@ -124,6 +124,31 @@ pub const Error = error{
     MutableRequired,
 };
 
+/// Encode clipboard text, treating CRLF as a single line break. The caller
+/// owns `allocation`, if present, and must keep it alive while using `vecs`.
+pub fn encodeClipboardText(
+    alloc: std.mem.Allocator,
+    data: []const u8,
+    opts: Options,
+) std.mem.Allocator.Error!struct {
+    vecs: [3][]const u8,
+    allocation: ?[]u8,
+} {
+    const buf = buf: {
+        // Bracketed paste would send both bytes, and unbracketed paste
+        // would convert the LF to a second CR.
+        if (std.mem.indexOf(u8, data, "\r\n") != null) {
+            break :buf try std.mem.replaceOwned(u8, alloc, data, "\r\n", "\n");
+        }
+
+        const vecs = encode(data, opts) catch |err| switch (err) {
+            error.MutableRequired => break :buf try alloc.dupe(u8, data),
+        };
+        return .{ .vecs = vecs, .allocation = null };
+    };
+    return .{ .vecs = encode(buf, opts), .allocation = buf };
+}
+
 /// Encode the given data for pasting directly into a writer. This is
 /// the same transformation as `encode` (unsafe bytes replaced, bracketed
 /// frame or newline conversion per `opts`) but the data is copied
@@ -237,6 +262,23 @@ test isSafeWith {
     try testing.expect(!isSafeWith("hello\rworld", .{ .bracketed = false }));
     try testing.expect(!isSafeWith("hello\r", .{ .bracketed = false }));
     try testing.expect(!isSafeWith("he\x1b[201~llo", .{ .bracketed = false }));
+}
+
+test "clipboard paste normalizes CRLF" {
+    const testing = std.testing;
+    const data = "first\r\n\r\nsecond\nthird\rfourth\r\n";
+
+    const bracketed = try encodeClipboardText(testing.allocator, data, .{ .bracketed = true });
+    defer if (bracketed.allocation) |buf| testing.allocator.free(buf);
+    try testing.expectEqualStrings(bracketed_prefix, bracketed.vecs[0]);
+    try testing.expectEqualStrings("first\n\nsecond\nthird\rfourth\n", bracketed.vecs[1]);
+    try testing.expectEqualStrings(bracketed_suffix, bracketed.vecs[2]);
+
+    const unbracketed = try encodeClipboardText(testing.allocator, data, .{ .bracketed = false });
+    defer if (unbracketed.allocation) |buf| testing.allocator.free(buf);
+    try testing.expectEqualStrings("", unbracketed.vecs[0]);
+    try testing.expectEqualStrings("first\r\rsecond\rthird\rfourth\r", unbracketed.vecs[1]);
+    try testing.expectEqualStrings("", unbracketed.vecs[2]);
 }
 
 test "encodeWriter bracketed" {
